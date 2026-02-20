@@ -1,80 +1,151 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import PostCard from './PostCard';
 import type { Post } from '../types';
-
-const samplePosts: Post[] = [
-  {
-    id: '1',
-    title: 'Welcome to Reddit Clone!',
-    content: 'This is a basic Reddit clone built with React and Neon Auth. You can create posts, vote, and leave comments.',
-    author: 'admin',
-    authorId: 'admin',
-    upvotes: 42,
-    downvotes: 3,
-    createdAt: new Date('2026-02-18'),
-    userVote: 0,
-    commentCount: 15,
-  },
-  {
-    id: '2',
-    title: 'Just discovered this awesome new technology',
-    content: 'Neon is a serverless Postgres platform that makes database management so much easier. Check it out!',
-    author: 'tech_enthusiast',
-    authorId: 'user1',
-    upvotes: 156,
-    downvotes: 12,
-    createdAt: new Date('2026-02-19'),
-    userVote: 0,
-    commentCount: 24,
-  },
-  {
-    id: '3',
-    title: 'What are your favorite programming languages?',
-    content: 'I love TypeScript for its type safety, but I also enjoy using Python for data science tasks. What about you?',
-    author: 'developer123',
-    authorId: 'user2',
-    upvotes: 89,
-    downvotes: 5,
-    createdAt: new Date('2026-02-20'),
-    userVote: 0,
-    commentCount: 38,
-  },
-  {
-    id: '4',
-    title: 'Tips for learning web development',
-    content: '1. Start with HTML, CSS, and JavaScript\n2. Learn a framework like React\n3. Build projects to practice\n4. Never stop learning!',
-    author: 'web_master',
-    authorId: 'user3',
-    upvotes: 234,
-    downvotes: 8,
-    createdAt: new Date('2026-02-20'),
-    userVote: 0,
-    commentCount: 56,
-  },
-];
+import { neon } from '../neon';
 
 export default function PostList() {
-  const [posts, setPosts] = useState<Post[]>(samplePosts);
+  const [posts, setPosts] = useState<Post[]>([]);
+  const [loading, setLoading] = useState(true);
+  const { data: session } = neon.auth.useSession();
 
-  const handleVote = (postId: string, voteType: 'up' | 'down') => {
-    setPosts((prevPosts) =>
-      prevPosts.map((post) => {
-        if (post.id !== postId) return post;
+  useEffect(() => {
+    async function fetchPosts() {
+      setLoading(true);
+      try {
+        const { data: postsData, error: postsError } = await neon
+          .from('posts')
+          .select('*')
+          .order('created_at', { ascending: false });
 
-        const currentVote = post.userVote || 0;
-        const voteChange = voteType === 'up' ? 1 : -1;
-        const newVote = currentVote === voteChange ? 0 : voteChange;
+        if (postsError) throw postsError;
+
+        if (!postsData || postsData.length === 0) {
+          setPosts([]);
+          setLoading(false);
+          return;
+        }
+
+        const postIds = postsData.map(p => p.id);
+
+        // Fetch votes for these posts
+        const { data: votesData } = await neon
+          .from('post_votes')
+          .select('*')
+          .in('post_id', postIds);
+
+        // Fetch comments to get counts
+        const { data: commentsData } = await neon
+          .from('comments')
+          .select('post_id')
+          .in('post_id', postIds);
+
+        const mappedPosts: Post[] = postsData.map(p => {
+          const postVotes = (votesData || []).filter(v => v.post_id === p.id);
+          const upvotes = postVotes.filter(v => v.vote === 1).length;
+          const downvotes = postVotes.filter(v => v.vote === -1).length;
+          const userVote = session?.user ? (postVotes.find(v => v.user_id === session.user.id)?.vote || 0) : 0;
+          const commentCount = (commentsData || []).filter(c => c.post_id === p.id).length;
+
+          return {
+            id: p.id.toString(),
+            title: p.title,
+            content: p.content,
+            author: p.author_name,
+            authorId: p.author_id,
+            upvotes,
+            downvotes,
+            createdAt: new Date(p.created_at),
+            userVote,
+            commentCount,
+          };
+        });
+
+        setPosts(mappedPosts);
+      } catch (error) {
+        console.error('Error fetching posts:', error);
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    fetchPosts();
+  }, [session]);
+
+  const handleVote = async (postId: string, voteType: 'up' | 'down') => {
+    if (!session?.user) {
+        // Handle unauthenticated - maybe redirect to sign in
+        return;
+    }
+
+    const post = posts.find(p => p.id === postId);
+    if (!post) return;
+
+    const currentVote = post.userVote || 0;
+    const voteChange = voteType === 'up' ? 1 : -1;
+    const newVote = currentVote === voteChange ? 0 : voteChange;
+
+    // Optimistic update
+    setPosts(prev => prev.map(p => {
+        if (p.id !== postId) return p;
+
+        let newUpvotes = p.upvotes;
+        let newDownvotes = p.downvotes;
+
+        // Remove old vote
+        if (currentVote === 1) newUpvotes--;
+        if (currentVote === -1) newDownvotes--;
+
+        // Add new vote
+        if (newVote === 1) newUpvotes++;
+        if (newVote === -1) newDownvotes++;
 
         return {
-          ...post,
-          upvotes: post.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-          downvotes: post.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-          userVote: newVote,
+            ...p,
+            upvotes: newUpvotes,
+            downvotes: newDownvotes,
+            userVote: newVote
         };
-      })
-    );
+    }));
+
+    try {
+        const numPostId = parseInt(postId);
+        if (newVote === 0) {
+            await neon.from('post_votes')
+                .delete()
+                .eq('post_id', numPostId)
+                .eq('user_id', session.user.id);
+        } else {
+            // Check if vote already exists
+            const { data: existingVote } = await neon.from('post_votes')
+                .select('*')
+                .eq('post_id', numPostId)
+                .eq('user_id', session.user.id)
+                .single();
+
+            if (existingVote) {
+                await neon.from('post_votes')
+                    .update({ vote: newVote })
+                    .eq('post_id', numPostId)
+                    .eq('user_id', session.user.id);
+            } else {
+                await neon.from('post_votes')
+                    .insert({
+                        post_id: numPostId,
+                        user_id: session.user.id,
+                        vote: newVote
+                    });
+            }
+        }
+    } catch (error) {
+        console.error('Error voting:', error);
+        // In a real app, we should revert the optimistic update here
+    }
   };
+
+  if (loading) {
+    return <div className="loading">Loading posts...</div>;
+  }
 
   return (
     <div className="post-list-container">
@@ -85,9 +156,15 @@ export default function PostList() {
         </Link>
       </div>
       <div className="posts-list">
-        {posts.map((post) => (
-          <PostCard key={post.id} post={post} onVote={handleVote} />
-        ))}
+        {posts.length === 0 ? (
+          <div className="no-posts">
+            <p>No posts yet. Be the first to share something!</p>
+          </div>
+        ) : (
+          posts.map((post) => (
+            <PostCard key={post.id} post={post} onVote={handleVote} />
+          ))
+        )}
       </div>
     </div>
   );
