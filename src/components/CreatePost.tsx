@@ -1,38 +1,43 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { Post } from '../types';
+import { neon } from '../lib/neon';
+import { db } from '../lib/db';
+import { posts } from '../db/schema';
 
 export default function CreatePost() {
   const navigate = useNavigate();
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
-  const author = localStorage.getItem('currentUser') || 'anonymous';
+  const { data: session, isPending } = neon.auth.useSession();
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
+    if (!session?.user) {
+      alert('You must be signed in to create a post');
+      return;
+    }
+
     if (!title.trim() || !content.trim()) {
       alert('Please fill in both title and content');
       return;
     }
 
-    const newPost: Post = {
-      id: Date.now().toString(),
-      title: title.trim(),
-      content: content.trim(),
-      author,
-      authorId: author,
-      upvotes: 0,
-      downvotes: 0,
-      createdAt: new Date(),
-      userVote: 0,
-    };
+    try {
+      await db.insert(posts).values({
+        title: title.trim(),
+        content: content.trim(),
+        authorId: session.user.id,
+      });
 
-    const existingPosts = JSON.parse(localStorage.getItem('posts') || '[]');
-    localStorage.setItem('posts', JSON.stringify([newPost, ...existingPosts]));
-
-    navigate('/');
+      navigate('/');
+    } catch (error) {
+      console.error('Failed to create post:', error);
+      alert('Failed to create post. Please try again.');
+    }
   };
+
+  if (isPending) return <div>Loading...</div>;
 
   return (
     <div className="create-post-container">

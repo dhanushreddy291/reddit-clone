@@ -1,80 +1,109 @@
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Link } from 'react-router-dom';
 import PostCard from './PostCard';
+import { db } from '../lib/db';
+import { posts, user, comments, votes } from '../db/schema';
+import { eq, sql, desc } from 'drizzle-orm';
 import type { Post } from '../types';
-
-const samplePosts: Post[] = [
-  {
-    id: '1',
-    title: 'Welcome to Reddit Clone!',
-    content: 'This is a basic Reddit clone built with React and Neon Auth. You can create posts, vote, and leave comments.',
-    author: 'admin',
-    authorId: 'admin',
-    upvotes: 42,
-    downvotes: 3,
-    createdAt: new Date('2026-02-18'),
-    userVote: 0,
-    commentCount: 15,
-  },
-  {
-    id: '2',
-    title: 'Just discovered this awesome new technology',
-    content: 'Neon is a serverless Postgres platform that makes database management so much easier. Check it out!',
-    author: 'tech_enthusiast',
-    authorId: 'user1',
-    upvotes: 156,
-    downvotes: 12,
-    createdAt: new Date('2026-02-19'),
-    userVote: 0,
-    commentCount: 24,
-  },
-  {
-    id: '3',
-    title: 'What are your favorite programming languages?',
-    content: 'I love TypeScript for its type safety, but I also enjoy using Python for data science tasks. What about you?',
-    author: 'developer123',
-    authorId: 'user2',
-    upvotes: 89,
-    downvotes: 5,
-    createdAt: new Date('2026-02-20'),
-    userVote: 0,
-    commentCount: 38,
-  },
-  {
-    id: '4',
-    title: 'Tips for learning web development',
-    content: '1. Start with HTML, CSS, and JavaScript\n2. Learn a framework like React\n3. Build projects to practice\n4. Never stop learning!',
-    author: 'web_master',
-    authorId: 'user3',
-    upvotes: 234,
-    downvotes: 8,
-    createdAt: new Date('2026-02-20'),
-    userVote: 0,
-    commentCount: 56,
-  },
-];
+import { neon } from '../lib/neon';
 
 export default function PostList() {
-  const [posts, setPosts] = useState<Post[]>(samplePosts);
+  const [postsList, setPostsList] = useState<Post[]>([]);
+  const [loading, setLoading] = useState(true);
+  const { data: session } = neon.auth.useSession();
 
-  const handleVote = (postId: string, voteType: 'up' | 'down') => {
-    setPosts((prevPosts) =>
-      prevPosts.map((post) => {
-        if (post.id !== postId) return post;
+  const fetchPosts = useCallback(async () => {
+    try {
+      setLoading(true);
+      const currentUserId = session?.user?.id;
 
-        const currentVote = post.userVote || 0;
-        const voteChange = voteType === 'up' ? 1 : -1;
-        const newVote = currentVote === voteChange ? 0 : voteChange;
+      const results = await db
+        .select({
+          id: posts.id,
+          title: posts.title,
+          content: posts.content,
+          author: user.name,
+          authorId: posts.authorId,
+          createdAt: posts.createdAt,
+          commentCount: sql<number>`count(distinct ${comments.id})`,
+          upvotes: sql<number>`count(distinct case when ${votes.value} = 1 then ${votes.id} end)`,
+          downvotes: sql<number>`count(distinct case when ${votes.value} = -1 then ${votes.id} end)`,
+          userVote: currentUserId
+            ? sql<number>`max(case when ${votes.userId} = ${currentUserId} then ${votes.value} else 0 end)`
+            : sql<number>`0`,
+        })
+        .from(posts)
+        .leftJoin(user, eq(posts.authorId, user.id))
+        .leftJoin(comments, eq(posts.id, comments.postId))
+        .leftJoin(votes, eq(posts.id, votes.postId))
+        .groupBy(posts.id, user.id)
+        .orderBy(desc(posts.createdAt));
 
-        return {
-          ...post,
-          upvotes: post.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-          downvotes: post.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-          userVote: newVote,
-        };
-      })
-    );
+      const formattedPosts: Post[] = results.map((p) => ({
+        id: p.id.toString(),
+        title: p.title,
+        content: p.content,
+        author: p.author || 'unknown',
+        authorId: p.authorId,
+        upvotes: Number(p.upvotes),
+        downvotes: Number(p.downvotes),
+        createdAt: new Date(p.createdAt),
+        userVote: Number(p.userVote),
+        commentCount: Number(p.commentCount),
+      }));
+
+      setPostsList(formattedPosts);
+    } catch (error) {
+      console.error('Failed to fetch posts:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, [session?.user?.id]);
+
+  useEffect(() => {
+    fetchPosts();
+  }, [fetchPosts]);
+
+  const handleVote = async (postId: string, voteType: 'up' | 'down') => {
+    if (!session?.user) {
+      alert('You must be signed in to vote');
+      return;
+    }
+
+    const voteValue = voteType === 'up' ? 1 : -1;
+    const post = postsList.find(p => p.id === postId);
+    if (!post) return;
+
+    const currentVote = post.userVote || 0;
+    const newVote = currentVote === voteValue ? 0 : voteValue;
+
+    try {
+      if (newVote === 0) {
+        // Remove vote
+        await db.delete(votes).where(
+          sql`${votes.userId} = ${session.user.id} and ${votes.postId} = ${Number(postId)}`
+        );
+      } else {
+        // Upsert vote
+        await db.insert(votes)
+          .values({
+            userId: session.user.id,
+            postId: Number(postId),
+            value: newVote,
+          })
+          .onConflictDoUpdate({
+            target: [votes.userId, votes.postId],
+            set: { value: newVote },
+          });
+      }
+      // Refresh posts to get updated counts
+      fetchPosts();
+    } catch (error) {
+      console.error('Failed to vote:', error);
+    }
   };
+
+  if (loading) return <div className="loading-container"><div className="loading">Loading posts...</div></div>;
 
   return (
     <div className="post-list-container">
@@ -85,9 +114,13 @@ export default function PostList() {
         </Link>
       </div>
       <div className="posts-list">
-        {posts.map((post) => (
-          <PostCard key={post.id} post={post} onVote={handleVote} />
-        ))}
+        {postsList.length === 0 ? (
+          <div className="no-posts">No posts found. Be the first to post!</div>
+        ) : (
+          postsList.map((post) => (
+            <PostCard key={post.id} post={post} onVote={handleVote} />
+          ))
+        )}
       </div>
     </div>
   );

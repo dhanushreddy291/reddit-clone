@@ -1,89 +1,222 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
+import { db } from '../lib/db';
+import { posts, user, comments, votes } from '../db/schema';
+import { eq, sql, desc, and, isNull } from 'drizzle-orm';
+import { neon } from '../lib/neon';
 import type { Post, Comment } from '../types';
 
 export default function PostDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const author = localStorage.getItem('currentUser') || 'anonymous';
+  const { data: session } = neon.auth.useSession();
   const prevIdRef = useRef<string | undefined>(undefined);
   const [post, setPost] = useState<Post | null>(null);
-  const [comments, setComments] = useState<Comment[]>([]);
+  const [commentsList, setCommentsList] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState('');
+  const [loading, setLoading] = useState(true);
+
+  const fetchPostAndComments = useCallback(async () => {
+    if (!id) return;
+    try {
+      setLoading(true);
+      const currentUserId = session?.user?.id;
+      const postIdNum = Number(id);
+
+      // Fetch Post
+      const postResults = await db
+        .select({
+          id: posts.id,
+          title: posts.title,
+          content: posts.content,
+          author: user.name,
+          authorId: posts.authorId,
+          createdAt: posts.createdAt,
+          upvotes: sql<number>`count(distinct case when ${votes.value} = 1 then ${votes.id} end)`,
+          downvotes: sql<number>`count(distinct case when ${votes.value} = -1 then ${votes.id} end)`,
+          userVote: currentUserId
+            ? sql<number>`max(case when ${votes.userId} = ${currentUserId} then ${votes.value} else 0 end)`
+            : sql<number>`0`,
+        })
+        .from(posts)
+        .leftJoin(user, eq(posts.authorId, user.id))
+        .leftJoin(votes, and(eq(posts.id, votes.postId), isNull(votes.commentId)))
+        .where(eq(posts.id, postIdNum))
+        .groupBy(posts.id, user.id);
+
+      if (postResults.length === 0) {
+        setPost(null);
+      } else {
+        const p = postResults[0];
+        setPost({
+          id: p.id.toString(),
+          title: p.title,
+          content: p.content,
+          author: p.author || 'unknown',
+          authorId: p.authorId,
+          upvotes: Number(p.upvotes),
+          downvotes: Number(p.downvotes),
+          createdAt: new Date(p.createdAt),
+          userVote: Number(p.userVote),
+        });
+      }
+
+      // Fetch Comments
+      const commentResults = await db
+        .select({
+          id: comments.id,
+          postId: comments.postId,
+          content: comments.content,
+          author: user.name,
+          authorId: comments.authorId,
+          createdAt: comments.createdAt,
+          upvotes: sql<number>`count(distinct case when ${votes.value} = 1 then ${votes.id} end)`,
+          downvotes: sql<number>`count(distinct case when ${votes.value} = -1 then ${votes.id} end)`,
+          userVote: currentUserId
+            ? sql<number>`max(case when ${votes.userId} = ${currentUserId} then ${votes.value} else 0 end)`
+            : sql<number>`0`,
+        })
+        .from(comments)
+        .leftJoin(user, eq(comments.authorId, user.id))
+        .leftJoin(votes, eq(comments.id, votes.commentId))
+        .where(eq(comments.postId, postIdNum))
+        .groupBy(comments.id, user.id)
+        .orderBy(desc(comments.createdAt));
+
+      const formattedComments: Comment[] = commentResults.map((c) => ({
+        id: c.id.toString(),
+        postId: c.postId.toString(),
+        content: c.content,
+        author: c.author || 'unknown',
+        authorId: c.authorId,
+        upvotes: Number(c.upvotes),
+        downvotes: Number(c.downvotes),
+        createdAt: new Date(c.createdAt),
+        userVote: Number(c.userVote),
+      }));
+
+      setCommentsList(formattedComments);
+    } catch (error) {
+      console.error('Failed to fetch post and comments:', error);
+    } finally {
+      setLoading(false);
+    }
+  }, [id, session?.user?.id]);
 
   useEffect(() => {
     if (id !== prevIdRef.current) {
       prevIdRef.current = id;
-      
-      const savedPosts = JSON.parse(localStorage.getItem('posts') || '[]');
-      const foundPost = savedPosts.find((p: Post) => p.id === id) || getSamplePost(id);
-      const sampleComments = getSampleComments(id || '');
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setPost(foundPost);
-      setComments(sampleComments);
+      fetchPostAndComments();
     }
-  }, [id]);
+  }, [id, fetchPostAndComments]);
 
-  const handleVote = (voteType: 'up' | 'down') => {
-    if (!post) return;
-    
-    const voteChange = voteType === 'up' ? 1 : -1;
+  const handleVote = async (voteType: 'up' | 'down') => {
+    if (!session?.user || !post) {
+      alert('You must be signed in to vote');
+      return;
+    }
+
+    const voteValue = voteType === 'up' ? 1 : -1;
     const currentVote = post.userVote || 0;
-    const newVote = currentVote === voteChange ? 0 : voteChange;
+    const newVote = currentVote === voteValue ? 0 : voteValue;
 
-    setPost({
-      ...post,
-      upvotes: post.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-      downvotes: post.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-      userVote: newVote,
-    });
+    try {
+      if (newVote === 0) {
+        await db.delete(votes).where(
+          and(
+            eq(votes.userId, session.user.id),
+            eq(votes.postId, Number(post.id)),
+            isNull(votes.commentId)
+          )
+        );
+      } else {
+        await db.insert(votes)
+          .values({
+            userId: session.user.id,
+            postId: Number(post.id),
+            value: newVote,
+          })
+          .onConflictDoUpdate({
+            target: [votes.userId, votes.postId],
+            set: { value: newVote },
+          });
+      }
+      fetchPostAndComments();
+    } catch (error) {
+      console.error('Failed to vote:', error);
+    }
   };
 
-  const handleCommentVote = (commentId: string, voteType: 'up' | 'down') => {
-    setComments((prevComments) =>
-      prevComments.map((comment) => {
-        if (comment.id !== commentId) return comment;
+  const handleCommentVote = async (commentId: string, voteType: 'up' | 'down') => {
+    if (!session?.user) {
+      alert('You must be signed in to vote');
+      return;
+    }
 
-        const voteChange = voteType === 'up' ? 1 : -1;
-        const currentVote = comment.userVote || 0;
-        const newVote = currentVote === voteChange ? 0 : voteChange;
+    const voteValue = voteType === 'up' ? 1 : -1;
+    const comment = commentsList.find(c => c.id === commentId);
+    if (!comment) return;
 
-        return {
-          ...comment,
-          upvotes: comment.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-          downvotes: comment.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-          userVote: newVote,
-        };
-      })
-    );
+    const currentVote = comment.userVote || 0;
+    const newVote = currentVote === voteValue ? 0 : voteValue;
+
+    try {
+      if (newVote === 0) {
+        await db.delete(votes).where(
+          and(
+            eq(votes.userId, session.user.id),
+            eq(votes.commentId, Number(commentId))
+          )
+        );
+      } else {
+        await db.insert(votes)
+          .values({
+            userId: session.user.id,
+            commentId: Number(commentId),
+            value: newVote,
+          })
+          .onConflictDoUpdate({
+            target: [votes.userId, votes.commentId],
+            set: { value: newVote },
+          });
+      }
+      fetchPostAndComments();
+    } catch (error) {
+      console.error('Failed to vote on comment:', error);
+    }
   };
 
-  const handleSubmitComment = (e: React.FormEvent) => {
+  const handleSubmitComment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!session?.user) {
+      alert('You must be signed in to comment');
+      return;
+    }
     
     if (!newComment.trim()) {
       alert('Please enter a comment');
       return;
     }
 
-    const newCommentObj: Comment = {
-      id: Date.now().toString(),
-      postId: id || '',
-      content: newComment.trim(),
-      author,
-      authorId: author,
-      upvotes: 0,
-      downvotes: 0,
-      createdAt: new Date(),
-      userVote: 0,
-    };
-
-    setComments([...comments, newCommentObj]);
-    setNewComment('');
+    try {
+      await db.insert(comments).values({
+        postId: Number(id),
+        authorId: session.user.id,
+        content: newComment.trim(),
+      });
+      setNewComment('');
+      fetchPostAndComments();
+    } catch (error) {
+      console.error('Failed to submit comment:', error);
+    }
   };
 
+  if (loading) {
+    return <div className="loading-container"><div className="loading">Loading post...</div></div>;
+  }
+
   if (!post) {
-    return <div className="loading">Loading post...</div>;
+    return <div className="error-container">Post not found</div>;
   }
 
   return (
@@ -124,7 +257,7 @@ export default function PostDetail() {
           </div>
         </div>
         <div className="comments-section">
-          <h2>{comments.length} Comments</h2>
+          <h2>{commentsList.length} Comments</h2>
           <form onSubmit={handleSubmitComment} className="comment-form">
             <textarea
               value={newComment}
@@ -137,7 +270,7 @@ export default function PostDetail() {
             </button>
           </form>
           <div className="comments-list">
-            {comments.map((comment) => (
+            {commentsList.map((comment) => (
               <div key={comment.id} className="comment-card">
                 <div className="comment-vote-section">
                   <button
@@ -170,108 +303,4 @@ export default function PostDetail() {
       </div>
     </div>
   );
-}
-
-function getSamplePost(id?: string): Post {
-  const samplePosts: Post[] = [
-    {
-      id: '1',
-      title: 'Welcome to Reddit Clone!',
-      content: 'This is a basic Reddit clone built with React and Neon Auth. You can create posts, vote, and leave comments.',
-      author: 'admin',
-      authorId: 'admin',
-      upvotes: 42,
-      downvotes: 3,
-      createdAt: new Date('2026-02-18'),
-      userVote: 0,
-      commentCount: 15,
-    },
-    {
-      id: '2',
-      title: 'Just discovered this awesome new technology',
-      content: 'Neon is a serverless Postgres platform that makes database management so much easier. Check it out!',
-      author: 'tech_enthusiast',
-      authorId: 'user1',
-      upvotes: 156,
-      downvotes: 12,
-      createdAt: new Date('2026-02-19'),
-      userVote: 0,
-      commentCount: 24,
-    },
-    {
-      id: '3',
-      title: 'What are your favorite programming languages?',
-      content: 'I love TypeScript for its type safety, but I also enjoy using Python for data science tasks. What about you?',
-      author: 'developer123',
-      authorId: 'user2',
-      upvotes: 89,
-      downvotes: 5,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 38,
-    },
-    {
-      id: '4',
-      title: 'Tips for learning web development',
-      content: '1. Start with HTML, CSS, and JavaScript\n2. Learn a framework like React\n3. Build projects to practice\n4. Never stop learning!',
-      author: 'web_master',
-      authorId: 'user3',
-      upvotes: 234,
-      downvotes: 8,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 56,
-    },
-  ];
-  return samplePosts.find(p => p.id === id) || samplePosts[0];
-}
-
-function getSampleComments(postId: string): Comment[] {
-  const sampleComments: Comment[] = [
-    {
-      id: 'c1',
-      postId: '1',
-      content: 'This is awesome! Great work building this.',
-      author: 'user1',
-      authorId: 'user1',
-      upvotes: 12,
-      downvotes: 1,
-      createdAt: new Date('2026-02-18T10:30:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c2',
-      postId: '1',
-      content: 'Looking forward to seeing more features!',
-      author: 'user2',
-      authorId: 'user2',
-      upvotes: 8,
-      downvotes: 0,
-      createdAt: new Date('2026-02-18T11:45:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c3',
-      postId: '2',
-      content: 'I agree! Neon has been a game-changer for me too.',
-      author: 'developer123',
-      authorId: 'user3',
-      upvotes: 23,
-      downvotes: 2,
-      createdAt: new Date('2026-02-19T09:00:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c4',
-      postId: '2',
-      content: 'The branching feature is particularly useful for testing.',
-      author: 'user4',
-      authorId: 'user4',
-      upvotes: 15,
-      downvotes: 1,
-      createdAt: new Date('2026-02-19T10:15:00'),
-      userVote: 0,
-    },
-  ];
-  return sampleComments.filter(c => c.postId === postId);
 }
