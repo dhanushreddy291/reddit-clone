@@ -1,90 +1,199 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import type { Post, Comment } from '../types';
+import { db } from '../neon';
+import { comments, users, votes } from '../db/schema';
+import { eq, and, sql } from 'drizzle-orm';
+import { authClient } from '../auth';
 
 export default function PostDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const author = localStorage.getItem('currentUser') || 'anonymous';
-  const prevIdRef = useRef<string | undefined>(undefined);
   const [post, setPost] = useState<Post | null>(null);
-  const [comments, setComments] = useState<Comment[]>([]);
+  const [commentsList, setCommentsList] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState('');
+  const [isLoading, setIsLoading] = useState(true);
+
+  const fetchPostAndComments = useCallback(async (postId: string) => {
+    try {
+      const { data } = await authClient.getSession();
+      const currentUserId = data?.user?.id || 'anon';
+
+      // Fetch Post
+      const postResult = await db.execute(sql`
+        SELECT
+          p.id,
+          p.title,
+          p.content,
+          p.created_at as "createdAt",
+          p.author_id as "authorId",
+          u.name as author,
+          (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) as "commentCount",
+          (SELECT COALESCE(SUM(CASE WHEN v.value = 1 THEN 1 ELSE 0 END), 0) FROM votes v WHERE v.post_id = p.id) as upvotes,
+          (SELECT COALESCE(SUM(CASE WHEN v.value = -1 THEN 1 ELSE 0 END), 0) FROM votes v WHERE v.post_id = p.id) as downvotes,
+          (SELECT v.value FROM votes v WHERE v.post_id = p.id AND v.user_id = ${currentUserId}) as "userVote"
+        FROM posts p
+        LEFT JOIN users u ON p.author_id = u.id
+        WHERE p.id = ${postId}
+      `);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if ((postResult as unknown as any[]).length === 0) {
+        navigate('/');
+        return;
+      }
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const row = (postResult as unknown as any[])[0];
+      const mappedPost: Post = {
+        id: row.id,
+        title: row.title,
+        content: row.content,
+        author: row.author || 'Anonymous',
+        authorId: row.authorId,
+        upvotes: Number(row.upvotes),
+        downvotes: Number(row.downvotes),
+        createdAt: new Date(row.createdAt),
+        userVote: Number(row.userVote) || 0,
+        commentCount: Number(row.commentCount),
+      };
+      setPost(mappedPost);
+
+      // Fetch Comments
+      const commentsResult = await db.execute(sql`
+        SELECT
+          c.id,
+          c.content,
+          c.created_at as "createdAt",
+          c.author_id as "authorId",
+          u.name as author,
+          (SELECT COALESCE(SUM(CASE WHEN v.value = 1 THEN 1 ELSE 0 END), 0) FROM votes v WHERE v.comment_id = c.id) as upvotes,
+          (SELECT COALESCE(SUM(CASE WHEN v.value = -1 THEN 1 ELSE 0 END), 0) FROM votes v WHERE v.comment_id = c.id) as downvotes,
+          (SELECT v.value FROM votes v WHERE v.comment_id = c.id AND v.user_id = ${currentUserId}) as "userVote"
+        FROM comments c
+        LEFT JOIN users u ON c.author_id = u.id
+        WHERE c.post_id = ${postId}
+        ORDER BY c.created_at ASC
+      `);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const mappedComments: Comment[] = (commentsResult as unknown as any[]).map((row: any) => ({
+        id: row.id,
+        postId: postId,
+        content: row.content,
+        author: row.author || 'Anonymous',
+        authorId: row.authorId,
+        upvotes: Number(row.upvotes),
+        downvotes: Number(row.downvotes),
+        createdAt: new Date(row.createdAt),
+        userVote: Number(row.userVote) || 0,
+      }));
+      setCommentsList(mappedComments);
+    } catch (error) {
+      console.error('Error fetching post:', error);
+    } finally {
+      setIsLoading(false);
+    }
+  }, [navigate]);
 
   useEffect(() => {
-    if (id !== prevIdRef.current) {
-      prevIdRef.current = id;
-      
-      const savedPosts = JSON.parse(localStorage.getItem('posts') || '[]');
-      const foundPost = savedPosts.find((p: Post) => p.id === id) || getSamplePost(id);
-      const sampleComments = getSampleComments(id || '');
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setPost(foundPost);
-      setComments(sampleComments);
+    if (id) {
+      fetchPostAndComments(id);
     }
-  }, [id]);
+  }, [id, fetchPostAndComments]);
 
-  const handleVote = (voteType: 'up' | 'down') => {
-    if (!post) return;
+  const handleVote = async (voteType: 'up' | 'down') => {
+    const { data } = await authClient.getSession();
+    if (!post || !data?.session) return;
     
-    const voteChange = voteType === 'up' ? 1 : -1;
-    const currentVote = post.userVote || 0;
-    const newVote = currentVote === voteChange ? 0 : voteChange;
+    try {
+      const user = data.user;
+      const userId = user.id;
+      const value = voteType === 'up' ? 1 : -1;
 
-    setPost({
-      ...post,
-      upvotes: post.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-      downvotes: post.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-      userVote: newVote,
-    });
+      // Ensure user exists
+      await db.insert(users).values({ id: user.id, name: user.name || 'Anonymous', email: user.email || '' }).onConflictDoNothing();
+
+      const existingVotes = await db.select().from(votes).where(and(eq(votes.postId, post.id), eq(votes.userId, userId)));
+      const existingVote = existingVotes[0];
+
+      if (existingVote) {
+        if (existingVote.value === value) {
+          await db.delete(votes).where(eq(votes.id, existingVote.id));
+        } else {
+          await db.update(votes).set({ value }).where(eq(votes.id, existingVote.id));
+        }
+      } else {
+        await db.insert(votes).values({ postId: post.id, userId, value });
+      }
+
+      fetchPostAndComments(post.id);
+    } catch (error) {
+      console.error('Error voting on post:', error);
+    }
   };
 
-  const handleCommentVote = (commentId: string, voteType: 'up' | 'down') => {
-    setComments((prevComments) =>
-      prevComments.map((comment) => {
-        if (comment.id !== commentId) return comment;
+  const handleCommentVote = async (commentId: string, voteType: 'up' | 'down') => {
+    const { data } = await authClient.getSession();
+    if (!data?.session) return;
 
-        const voteChange = voteType === 'up' ? 1 : -1;
-        const currentVote = comment.userVote || 0;
-        const newVote = currentVote === voteChange ? 0 : voteChange;
+    try {
+      const user = data.user;
+      const userId = user.id;
+      const value = voteType === 'up' ? 1 : -1;
 
-        return {
-          ...comment,
-          upvotes: comment.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-          downvotes: comment.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-          userVote: newVote,
-        };
-      })
-    );
+       // Ensure user exists
+      await db.insert(users).values({ id: user.id, name: user.name || 'Anonymous', email: user.email || '' }).onConflictDoNothing();
+
+      const existingVotes = await db.select().from(votes).where(and(eq(votes.commentId, commentId), eq(votes.userId, userId)));
+      const existingVote = existingVotes[0];
+
+      if (existingVote) {
+        if (existingVote.value === value) {
+          await db.delete(votes).where(eq(votes.id, existingVote.id));
+        } else {
+          await db.update(votes).set({ value }).where(eq(votes.id, existingVote.id));
+        }
+      } else {
+        await db.insert(votes).values({ commentId, userId, value });
+      }
+
+      if (post) fetchPostAndComments(post.id);
+    } catch (error) {
+      console.error('Error voting on comment:', error);
+    }
   };
 
-  const handleSubmitComment = (e: React.FormEvent) => {
+  const handleSubmitComment = async (e: React.FormEvent) => {
     e.preventDefault();
-    
-    if (!newComment.trim()) {
-      alert('Please enter a comment');
-      return;
+    if (!newComment.trim() || !post) return;
+
+    try {
+      const { data } = await authClient.getSession();
+      const user = data?.user;
+      if (!user) throw new Error('User not found');
+
+       // Ensure user exists
+      await db.insert(users).values({ id: user.id, name: user.name || 'Anonymous', email: user.email || '' }).onConflictDoNothing();
+
+      await db.insert(comments).values({
+        postId: post.id,
+        content: newComment.trim(),
+        authorId: user.id,
+      });
+
+      setNewComment('');
+      fetchPostAndComments(post.id);
+    } catch (error) {
+      console.error('Error adding comment:', error);
     }
-
-    const newCommentObj: Comment = {
-      id: Date.now().toString(),
-      postId: id || '',
-      content: newComment.trim(),
-      author,
-      authorId: author,
-      upvotes: 0,
-      downvotes: 0,
-      createdAt: new Date(),
-      userVote: 0,
-    };
-
-    setComments([...comments, newCommentObj]);
-    setNewComment('');
   };
 
-  if (!post) {
+  if (isLoading) {
     return <div className="loading">Loading post...</div>;
   }
+
+  if (!post) return null;
 
   return (
     <div className="post-detail-container">
@@ -124,7 +233,7 @@ export default function PostDetail() {
           </div>
         </div>
         <div className="comments-section">
-          <h2>{comments.length} Comments</h2>
+          <h2>{commentsList.length} Comments</h2>
           <form onSubmit={handleSubmitComment} className="comment-form">
             <textarea
               value={newComment}
@@ -137,7 +246,7 @@ export default function PostDetail() {
             </button>
           </form>
           <div className="comments-list">
-            {comments.map((comment) => (
+            {commentsList.map((comment) => (
               <div key={comment.id} className="comment-card">
                 <div className="comment-vote-section">
                   <button
@@ -170,108 +279,4 @@ export default function PostDetail() {
       </div>
     </div>
   );
-}
-
-function getSamplePost(id?: string): Post {
-  const samplePosts: Post[] = [
-    {
-      id: '1',
-      title: 'Welcome to Reddit Clone!',
-      content: 'This is a basic Reddit clone built with React and Neon Auth. You can create posts, vote, and leave comments.',
-      author: 'admin',
-      authorId: 'admin',
-      upvotes: 42,
-      downvotes: 3,
-      createdAt: new Date('2026-02-18'),
-      userVote: 0,
-      commentCount: 15,
-    },
-    {
-      id: '2',
-      title: 'Just discovered this awesome new technology',
-      content: 'Neon is a serverless Postgres platform that makes database management so much easier. Check it out!',
-      author: 'tech_enthusiast',
-      authorId: 'user1',
-      upvotes: 156,
-      downvotes: 12,
-      createdAt: new Date('2026-02-19'),
-      userVote: 0,
-      commentCount: 24,
-    },
-    {
-      id: '3',
-      title: 'What are your favorite programming languages?',
-      content: 'I love TypeScript for its type safety, but I also enjoy using Python for data science tasks. What about you?',
-      author: 'developer123',
-      authorId: 'user2',
-      upvotes: 89,
-      downvotes: 5,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 38,
-    },
-    {
-      id: '4',
-      title: 'Tips for learning web development',
-      content: '1. Start with HTML, CSS, and JavaScript\n2. Learn a framework like React\n3. Build projects to practice\n4. Never stop learning!',
-      author: 'web_master',
-      authorId: 'user3',
-      upvotes: 234,
-      downvotes: 8,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 56,
-    },
-  ];
-  return samplePosts.find(p => p.id === id) || samplePosts[0];
-}
-
-function getSampleComments(postId: string): Comment[] {
-  const sampleComments: Comment[] = [
-    {
-      id: 'c1',
-      postId: '1',
-      content: 'This is awesome! Great work building this.',
-      author: 'user1',
-      authorId: 'user1',
-      upvotes: 12,
-      downvotes: 1,
-      createdAt: new Date('2026-02-18T10:30:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c2',
-      postId: '1',
-      content: 'Looking forward to seeing more features!',
-      author: 'user2',
-      authorId: 'user2',
-      upvotes: 8,
-      downvotes: 0,
-      createdAt: new Date('2026-02-18T11:45:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c3',
-      postId: '2',
-      content: 'I agree! Neon has been a game-changer for me too.',
-      author: 'developer123',
-      authorId: 'user3',
-      upvotes: 23,
-      downvotes: 2,
-      createdAt: new Date('2026-02-19T09:00:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c4',
-      postId: '2',
-      content: 'The branching feature is particularly useful for testing.',
-      author: 'user4',
-      authorId: 'user4',
-      upvotes: 15,
-      downvotes: 1,
-      createdAt: new Date('2026-02-19T10:15:00'),
-      userVote: 0,
-    },
-  ];
-  return sampleComments.filter(c => c.postId === postId);
 }
