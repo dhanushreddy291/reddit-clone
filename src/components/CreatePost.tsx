@@ -1,37 +1,45 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { Post } from '../types';
+import { neon } from '../neon';
 
 export default function CreatePost() {
   const navigate = useNavigate();
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
-  const author = localStorage.getItem('currentUser') || 'anonymous';
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const { data: session } = neon.auth.useSession();
+  const currentUser = session?.user;
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
+    if (!currentUser) {
+      alert('Please sign in to create a post');
+      return;
+    }
+
     if (!title.trim() || !content.trim()) {
       alert('Please fill in both title and content');
       return;
     }
 
-    const newPost: Post = {
-      id: Date.now().toString(),
-      title: title.trim(),
-      content: content.trim(),
-      author,
-      authorId: author,
-      upvotes: 0,
-      downvotes: 0,
-      createdAt: new Date(),
-      userVote: 0,
-    };
+    setIsSubmitting(true);
+    try {
+      const { error } = await neon.from('posts').insert({
+        title: title.trim(),
+        content: content.trim(),
+        author_id: currentUser.id,
+      });
 
-    const existingPosts = JSON.parse(localStorage.getItem('posts') || '[]');
-    localStorage.setItem('posts', JSON.stringify([newPost, ...existingPosts]));
+      if (error) throw error;
 
-    navigate('/');
+      navigate('/');
+    } catch (error) {
+      console.error('Error creating post:', error);
+      alert('Failed to create post. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -66,8 +74,8 @@ export default function CreatePost() {
             <button type="button" onClick={() => navigate('/')} className="cancel-button">
               Cancel
             </button>
-            <button type="submit" className="submit-button">
-              Post
+            <button type="submit" className="submit-button" disabled={isSubmitting}>
+              {isSubmitting ? 'Posting...' : 'Post'}
             </button>
           </div>
         </form>

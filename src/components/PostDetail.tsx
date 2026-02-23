@@ -1,88 +1,231 @@
-import { useState, useEffect, useRef } from 'react';
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import type { Post, Comment } from '../types';
+import { neon } from '../neon';
 
 export default function PostDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
-  const author = localStorage.getItem('currentUser') || 'anonymous';
-  const prevIdRef = useRef<string | undefined>(undefined);
   const [post, setPost] = useState<Post | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [newComment, setNewComment] = useState('');
+  const [loading, setLoading] = useState(true);
+  const { data: session } = neon.auth.useSession();
+  const currentUser = session?.user;
 
   useEffect(() => {
-    if (id !== prevIdRef.current) {
-      prevIdRef.current = id;
-      
-      const savedPosts = JSON.parse(localStorage.getItem('posts') || '[]');
-      const foundPost = savedPosts.find((p: Post) => p.id === id) || getSamplePost(id);
-      const sampleComments = getSampleComments(id || '');
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setPost(foundPost);
-      setComments(sampleComments);
-    }
-  }, [id]);
+    const fetchPostAndComments = async () => {
+      if (!id) return;
+      setLoading(true);
+      try {
+        // Fetch post details
+        const { data: postData, error: postError } = await neon
+          .from('posts')
+          .select('*, author:author_id(name), votes(vote_type, user_id)')
+          .eq('id', id)
+          .single();
 
-  const handleVote = (voteType: 'up' | 'down') => {
-    if (!post) return;
-    
-    const voteChange = voteType === 'up' ? 1 : -1;
-    const currentVote = post.userVote || 0;
-    const newVote = currentVote === voteChange ? 0 : voteChange;
+        if (postError) throw postError;
 
-    setPost({
-      ...post,
-      upvotes: post.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-      downvotes: post.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-      userVote: newVote,
-    });
-  };
+        const upvotes = (postData.votes as any[])?.filter((v: any) => v.vote_type === 1).length || 0;
+        const downvotes = (postData.votes as any[])?.filter((v: any) => v.vote_type === -1).length || 0;
+        const userVote = (postData.votes as any[])?.find((v: any) => v.user_id === currentUser?.id)?.vote_type || 0;
 
-  const handleCommentVote = (commentId: string, voteType: 'up' | 'down') => {
-    setComments((prevComments) =>
-      prevComments.map((comment) => {
-        if (comment.id !== commentId) return comment;
+        setPost({
+          id: postData.id,
+          title: postData.title,
+          content: postData.content,
+          author: (postData.author as any)?.name || 'Unknown',
+          authorId: postData.author_id,
+          upvotes,
+          downvotes,
+          createdAt: new Date(postData.created_at as string),
+          userVote,
+        });
 
-        const voteChange = voteType === 'up' ? 1 : -1;
-        const currentVote = comment.userVote || 0;
-        const newVote = currentVote === voteChange ? 0 : voteChange;
+        // Fetch comments
+        const { data: commentsData, error: commentsError } = await neon
+          .from('comments')
+          .select('*, author:author_id(name), votes(vote_type, user_id)')
+          .eq('post_id', id)
+          .order('created_at', { ascending: true });
+
+        if (commentsError) throw commentsError;
+
+        const formattedComments: Comment[] = (commentsData || []).map((c: any) => {
+          const cUpvotes = (c.votes as any[])?.filter((v: any) => v.vote_type === 1).length || 0;
+          const cDownvotes = (c.votes as any[])?.filter((v: any) => v.vote_type === -1).length || 0;
+          const cUserVote = (c.votes as any[])?.find((v: any) => v.user_id === currentUser?.id)?.vote_type || 0;
+
+          return {
+            id: c.id,
+            postId: c.post_id,
+            content: c.content,
+            author: (c.author as any)?.name || 'Unknown',
+            authorId: c.author_id,
+            upvotes: cUpvotes,
+            downvotes: cDownvotes,
+            createdAt: new Date(c.created_at as string),
+            userVote: cUserVote,
+          };
+        });
+
+        setComments(formattedComments);
+      } catch (error) {
+        console.error('Error fetching post detail:', error);
+      } finally {
+        setLoading(false);
+      }
+    };
+
+    fetchPostAndComments();
+  }, [id, currentUser?.id]);
+
+  const refreshPostAndComments = async () => {
+    if (!id) return;
+    try {
+      const { data: postData, error: postError } = await neon
+        .from('posts')
+        .select('*, author:author_id(name), votes(vote_type, user_id)')
+        .eq('id', id)
+        .single();
+
+      if (postError) throw postError;
+
+      const upvotes = (postData.votes as any[])?.filter((v: any) => v.vote_type === 1).length || 0;
+      const downvotes = (postData.votes as any[])?.filter((v: any) => v.vote_type === -1).length || 0;
+      const userVote = (postData.votes as any[])?.find((v: any) => v.user_id === currentUser?.id)?.vote_type || 0;
+
+      setPost({
+        id: postData.id,
+        title: postData.title,
+        content: postData.content,
+        author: (postData.author as any)?.name || 'Unknown',
+        authorId: postData.author_id,
+        upvotes,
+        downvotes,
+        createdAt: new Date(postData.created_at as string),
+        userVote,
+      });
+
+      const { data: commentsData, error: commentsError } = await neon
+        .from('comments')
+        .select('*, author:author_id(name), votes(vote_type, user_id)')
+        .eq('post_id', id)
+        .order('created_at', { ascending: true });
+
+      if (commentsError) throw commentsError;
+
+      const formattedComments: Comment[] = (commentsData || []).map((c: any) => {
+        const cUpvotes = (c.votes as any[])?.filter((v: any) => v.vote_type === 1).length || 0;
+        const cDownvotes = (c.votes as any[])?.filter((v: any) => v.vote_type === -1).length || 0;
+        const cUserVote = (c.votes as any[])?.find((v: any) => v.user_id === currentUser?.id)?.vote_type || 0;
 
         return {
-          ...comment,
-          upvotes: comment.upvotes + (newVote === 1 && currentVote !== 1 ? 1 : newVote === 0 && currentVote === 1 ? -1 : 0),
-          downvotes: comment.downvotes + (newVote === -1 && currentVote !== -1 ? 1 : newVote === 0 && currentVote === -1 ? -1 : 0),
-          userVote: newVote,
+          id: c.id,
+          postId: c.post_id,
+          content: c.content,
+          author: (c.author as any)?.name || 'Unknown',
+          authorId: c.author_id,
+          upvotes: cUpvotes,
+          downvotes: cDownvotes,
+          createdAt: new Date(c.created_at as string),
+          userVote: cUserVote,
         };
-      })
-    );
+      });
+
+      setComments(formattedComments);
+    } catch (error) {
+      console.error('Error refreshing post detail:', error);
+    }
   };
 
-  const handleSubmitComment = (e: React.FormEvent) => {
+  const handleVote = async (voteType: 'up' | 'down') => {
+    if (!currentUser || !post) {
+      alert('Please sign in to vote');
+      return;
+    }
+
+    const currentVote = post.userVote || 0;
+    const voteChange = voteType === 'up' ? 1 : -1;
+    const newVote = currentVote === voteChange ? 0 : voteChange;
+
+    try {
+      if (newVote === 0) {
+        await neon.from('votes').delete().match({ post_id: post.id, user_id: currentUser.id });
+      } else {
+        await neon.from('votes').upsert({
+          post_id: post.id,
+          user_id: currentUser.id,
+          vote_type: newVote
+        });
+      }
+      refreshPostAndComments();
+    } catch (error) {
+      console.error('Error voting:', error);
+    }
+  };
+
+  const handleCommentVote = async (commentId: string, voteType: 'up' | 'down') => {
+    if (!currentUser) {
+      alert('Please sign in to vote');
+      return;
+    }
+
+    const comment = comments.find(c => c.id === commentId);
+    if (!comment) return;
+
+    const currentVote = comment.userVote || 0;
+    const voteChange = voteType === 'up' ? 1 : -1;
+    const newVote = currentVote === voteChange ? 0 : voteChange;
+
+    try {
+      if (newVote === 0) {
+        await neon.from('votes').delete().match({ comment_id: commentId, user_id: currentUser.id });
+      } else {
+        await neon.from('votes').upsert({
+          comment_id: commentId,
+          user_id: currentUser.id,
+          vote_type: newVote
+        });
+      }
+      refreshPostAndComments();
+    } catch (error) {
+      console.error('Error voting on comment:', error);
+    }
+  };
+
+  const handleSubmitComment = async (e: React.FormEvent) => {
     e.preventDefault();
     
+    if (!currentUser) {
+      alert('Please sign in to comment');
+      return;
+    }
+
     if (!newComment.trim()) {
       alert('Please enter a comment');
       return;
     }
 
-    const newCommentObj: Comment = {
-      id: Date.now().toString(),
-      postId: id || '',
-      content: newComment.trim(),
-      author,
-      authorId: author,
-      upvotes: 0,
-      downvotes: 0,
-      createdAt: new Date(),
-      userVote: 0,
-    };
+    try {
+      const { error } = await neon.from('comments').insert({
+        post_id: id,
+        content: newComment.trim(),
+        author_id: currentUser.id,
+      });
 
-    setComments([...comments, newCommentObj]);
-    setNewComment('');
+      if (error) throw error;
+
+      setNewComment('');
+      refreshPostAndComments();
+    } catch (error) {
+      console.error('Error submitting comment:', error);
+    }
   };
 
-  if (!post) {
+  if (loading || !post) {
     return <div className="loading">Loading post...</div>;
   }
 
@@ -170,108 +313,4 @@ export default function PostDetail() {
       </div>
     </div>
   );
-}
-
-function getSamplePost(id?: string): Post {
-  const samplePosts: Post[] = [
-    {
-      id: '1',
-      title: 'Welcome to Reddit Clone!',
-      content: 'This is a basic Reddit clone built with React and Neon Auth. You can create posts, vote, and leave comments.',
-      author: 'admin',
-      authorId: 'admin',
-      upvotes: 42,
-      downvotes: 3,
-      createdAt: new Date('2026-02-18'),
-      userVote: 0,
-      commentCount: 15,
-    },
-    {
-      id: '2',
-      title: 'Just discovered this awesome new technology',
-      content: 'Neon is a serverless Postgres platform that makes database management so much easier. Check it out!',
-      author: 'tech_enthusiast',
-      authorId: 'user1',
-      upvotes: 156,
-      downvotes: 12,
-      createdAt: new Date('2026-02-19'),
-      userVote: 0,
-      commentCount: 24,
-    },
-    {
-      id: '3',
-      title: 'What are your favorite programming languages?',
-      content: 'I love TypeScript for its type safety, but I also enjoy using Python for data science tasks. What about you?',
-      author: 'developer123',
-      authorId: 'user2',
-      upvotes: 89,
-      downvotes: 5,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 38,
-    },
-    {
-      id: '4',
-      title: 'Tips for learning web development',
-      content: '1. Start with HTML, CSS, and JavaScript\n2. Learn a framework like React\n3. Build projects to practice\n4. Never stop learning!',
-      author: 'web_master',
-      authorId: 'user3',
-      upvotes: 234,
-      downvotes: 8,
-      createdAt: new Date('2026-02-20'),
-      userVote: 0,
-      commentCount: 56,
-    },
-  ];
-  return samplePosts.find(p => p.id === id) || samplePosts[0];
-}
-
-function getSampleComments(postId: string): Comment[] {
-  const sampleComments: Comment[] = [
-    {
-      id: 'c1',
-      postId: '1',
-      content: 'This is awesome! Great work building this.',
-      author: 'user1',
-      authorId: 'user1',
-      upvotes: 12,
-      downvotes: 1,
-      createdAt: new Date('2026-02-18T10:30:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c2',
-      postId: '1',
-      content: 'Looking forward to seeing more features!',
-      author: 'user2',
-      authorId: 'user2',
-      upvotes: 8,
-      downvotes: 0,
-      createdAt: new Date('2026-02-18T11:45:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c3',
-      postId: '2',
-      content: 'I agree! Neon has been a game-changer for me too.',
-      author: 'developer123',
-      authorId: 'user3',
-      upvotes: 23,
-      downvotes: 2,
-      createdAt: new Date('2026-02-19T09:00:00'),
-      userVote: 0,
-    },
-    {
-      id: 'c4',
-      postId: '2',
-      content: 'The branching feature is particularly useful for testing.',
-      author: 'user4',
-      authorId: 'user4',
-      upvotes: 15,
-      downvotes: 1,
-      createdAt: new Date('2026-02-19T10:15:00'),
-      userVote: 0,
-    },
-  ];
-  return sampleComments.filter(c => c.postId === postId);
 }
